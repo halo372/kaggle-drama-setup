@@ -67,6 +67,8 @@ def video_size(path):
     w, h = _probe(path, ["-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0"]).split("x")[:2]
     return int(w), int(h)
 
+_inp = [p.name for p in pathlib.Path("/kaggle/input").rglob("*") if p.is_file()] if pathlib.Path("/kaggle/input").exists() else []
+print(f"📂 /kaggle/input files ({len(_inp)}):", _inp[:20], flush=True)
 write_result("running", progress="setup: installing dependencies and downloading model weights")
 with guard("setup"):
     run_step("ltx_step1_setup", "__STEP1__")

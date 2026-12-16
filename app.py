@@ -444,9 +444,16 @@ with st.sidebar:
         "Cached model datasets (optional)",
         "",
         placeholder="user/ltx25-weights-1, user/ltx25-weights-2",
-        help="Comma-separated Kaggle dataset slugs attached to /kaggle/input so Step 1 symlinks the 40 GB weights instead of re-downloading.",
+        help="Comma-separated Kaggle dataset slugs (or URLs) attached to /kaggle/input so Step 1 symlinks the 40 GB weights instead of re-downloading.",
     )
-    dataset_sources = [s.strip() for s in ds_raw.split(",") if s.strip()]
+    dataset_sources = []
+    for s in ds_raw.split(","):
+        s = s.strip().rstrip("/")
+        if "kaggle.com/datasets/" in s:
+            s = s.split("kaggle.com/datasets/", 1)[1]
+        parts = [p for p in s.split("/") if p]
+        if len(parts) >= 2:
+            dataset_sources.append(f"{parts[0]}/{parts[1]}")
     if st.button("Test Kaggle connection", disabled=not (secret("KAGGLE_USERNAME") and (secret("KAGGLE_KEY") or secret("KAGGLE_API_TOKEN")))):
         ok_k, out_k = run_kaggle(["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
         if ok_k:
