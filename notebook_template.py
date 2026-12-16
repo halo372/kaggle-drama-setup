@@ -9,6 +9,7 @@ Results land in /kaggle/working so the dashboard can download them with `kaggle 
 """
 import base64
 import json
+from functools import lru_cache
 from pathlib import Path
 
 BASE_NOTEBOOK = Path(__file__).parent / "ltx_base.ipynb"
@@ -133,7 +134,10 @@ def verify_clip(path):
 
 def build_prompt(sc):
     # LTX-2.5 makes the soundtrack from the prompt: put the speech and the sounds in it.
-    parts = [CFG["character_description"], sc["visual_prompt"].strip(), "Camera: " + sc["camera"].strip().rstrip(".") + "."]
+    parts = [CFG.get("character_description", ""), sc.get("visual_prompt", "").strip()]
+    cam = (sc.get("camera") or "").strip().rstrip(".")
+    if cam:
+        parts.append("Camera: " + cam + ".")
     for d in sc.get("dialogue") or []:
         parts.append(d["speaker"] + ' says: "' + d["line"].strip() + '"')
     cues = ", ".join(sc.get("sound_cues") or [])
@@ -389,6 +393,7 @@ def _b64(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+@lru_cache(maxsize=1)
 def _base_steps():
     nb = json.loads(BASE_NOTEBOOK.read_text(encoding="utf-8"))
     code = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]

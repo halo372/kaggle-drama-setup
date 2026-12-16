@@ -34,11 +34,14 @@ ASPECTS = ["16:9 Landscape", "9:16 Portrait", "1:1 Square", "4:3 Standard", "3:4
 # Secrets
 # ---------------------------------------------------------------------------------------
 def secret(name: str, default: str = "") -> str:
+    override = st.session_state.get("_secrets", {}).get(name)
+    if override:
+        return str(override).strip()
     try:
         v = st.secrets.get(name)
     except Exception:
         v = None
-    return str(v) if v else os.environ.get(name, default)
+    return str(v).strip() if v else os.environ.get(name, default).strip()
 
 
 # ---------------------------------------------------------------------------------------
@@ -110,9 +113,11 @@ def generate_shot_list(idea: str, n_scenes: int, genre: str, model: str) -> dict
 # Kaggle CLI wrappers
 # ---------------------------------------------------------------------------------------
 def kaggle_cmd() -> list[str]:
-    local = Path(sys.executable).parent / "kaggle"
-    if local.exists():
-        return [str(local)]
+    exe_dir = Path(sys.executable).parent
+    for name in ("kaggle", "kaggle.exe"):
+        local = exe_dir / name
+        if local.exists():
+            return [str(local)]
     found = shutil.which("kaggle")
     if found:
         return [found]
@@ -121,8 +126,12 @@ def kaggle_cmd() -> list[str]:
 
 def run_kaggle(args: list[str], timeout: int = 300) -> tuple[bool, str]:
     env = os.environ.copy()
-    env["KAGGLE_USERNAME"] = secret("KAGGLE_USERNAME")
-    env["KAGGLE_KEY"] = secret("KAGGLE_KEY")
+    if secret("KAGGLE_USERNAME"):
+        env["KAGGLE_USERNAME"] = secret("KAGGLE_USERNAME")
+    if secret("KAGGLE_KEY"):
+        env["KAGGLE_KEY"] = secret("KAGGLE_KEY")
+    if secret("KAGGLE_API_TOKEN"):
+        env["KAGGLE_API_TOKEN"] = secret("KAGGLE_API_TOKEN")
     try:
         p = subprocess.run(kaggle_cmd() + args, env=env, capture_output=True, text=True, timeout=timeout)
     except Exception as e:
@@ -132,29 +141,36 @@ def run_kaggle(args: list[str], timeout: int = 300) -> tuple[bool, str]:
 
 def parse_status(text: str) -> str:
     t = text.lower()
+    m = re.search(r'status\s+["\']?(?:kernelworkerstatus\.)?([a-z_]+)', t)
+    token = m.group(1) if m else t
     for key, name in (("complete", "COMPLETE"), ("error", "ERROR"), ("cancel", "CANCELED"),
                       ("running", "RUNNING"), ("queued", "QUEUED")):
-        if key in t:
+        if key in token:
             return name
     return "UNKNOWN"
 
 
 def push_kernel(notebook: dict, slug: str) -> tuple[bool, str]:
     d = Path(tempfile.mkdtemp(prefix="autodrama_"))
-    (d / "notebook.ipynb").write_text(json.dumps(notebook))
-    (d / "kernel-metadata.json").write_text(json.dumps({
-        "id": f"{secret('KAGGLE_USERNAME')}/{slug}",
-        "title": slug,
-        "code_file": "notebook.ipynb",
-        "language": "python",
-        "kernel_type": "notebook",
-        "is_private": "true",
-        "enable_gpu": "true",
-        "enable_internet": "true",
-        "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": [],
-    }, indent=2))
-    ok, out = run_kaggle(["kernels", "push", "-p", str(d)])
-    return ok and "successfully pushed" in out.lower(), out.strip()
+    try:
+        (d / "notebook.ipynb").write_text(json.dumps(notebook), encoding="utf-8")
+        (d / "kernel-metadata.json").write_text(json.dumps({
+            "id": f"{secret('KAGGLE_USERNAME')}/{slug}",
+            "title": slug,
+            "code_file": "notebook.ipynb",
+            "language": "python",
+            "kernel_type": "notebook",
+            "is_private": True,
+            "enable_gpu": True,
+            "enable_tpu": False,
+            "enable_internet": True,
+            "machine_shape": "NvidiaTeslaT4",
+            "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": [],
+        }, indent=2), encoding="utf-8")
+        ok, out = run_kaggle(["kernels", "push", "-p", str(d)])
+        return ok and ("successfully pushed" in out.lower() or "kernel version" in out.lower()), out.strip()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------------------
@@ -191,37 +207,61 @@ def fmt_elapsed(sec: float) -> str:
 # ---------------------------------------------------------------------------------------
 # Polling
 # ---------------------------------------------------------------------------------------
+def set_active_run(run: dict):
+    st.session_state["run"] = run
+    st.query_params["ref"] = run["ref"]
+    st.query_params["started"] = str(int(run["started"]))
+    if run.get("run_id"):
+        st.query_params["run_id"] = run["run_id"]
+    elif "run_id" in st.query_params:
+        del st.query_params["run_id"]
+
+
+def clear_active_run():
+    st.session_state.pop("run", None)
+    for k in ("ref", "run_id", "started"):
+        if k in st.query_params:
+            del st.query_params[k]
+
+
 def poll_once(run: dict):
     ok, out = run_kaggle(["kernels", "status", run["ref"]], timeout=60)
     run["last_checked"] = time.time()
     run["status"] = parse_status(out) if ok else "UNKNOWN"
+    if not ok and out.strip():
+        run["status_msg"] = out.strip()
     elapsed = time.time() - run["started"]
     if run["status"] not in ("COMPLETE", "ERROR", "CANCELED") or elapsed < STALE_GRACE_SECONDS:
         return
 
     d = Path(tempfile.mkdtemp(prefix="autodrama_out_"))
-    run_kaggle(["kernels", "output", run["ref"], "-p", str(d)], timeout=900)
-    result = None
-    if (d / "result.json").exists():
-        try:
-            result = json.loads((d / "result.json").read_text())
-        except Exception:
-            pass
-    logs = list(d.glob("*.log"))
-    if logs:
-        run["log"] = logs[0].read_text(errors="ignore")[-6000:]
+    try:
+        ok_out, out_msg = run_kaggle(["kernels", "output", run["ref"], "-p", str(d)], timeout=900)
+        result = None
+        if (d / "result.json").exists():
+            try:
+                result = json.loads((d / "result.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        logs = list(d.glob("*.log"))
+        if logs:
+            run["log"] = logs[0].read_text(errors="ignore")[-8000:]
+        elif not ok_out and out_msg.strip():
+            run["log"] = out_msg.strip()[-8000:]
 
-    fresh = result and (run.get("run_id") is None or result.get("run_id") == run["run_id"])
-    if fresh:
-        run["result"], run["done"] = result, True
-        if result.get("status") == "complete":
-            run["files"] = {n: (d / n).read_bytes() for n in ("final_episode.mp4", "captions.srt", "thumbnail.jpg", "scenes.json")
-                            if (d / n).exists()}
-        return
-    run["fetch_attempts"] = run.get("fetch_attempts", 0) + 1
-    if run["status"] != "COMPLETE" or run["fetch_attempts"] >= 3:
-        run["done"] = True
-        run["result"] = {"status": "error", "error": f"Kernel ended with status {run['status']} and no matching result.json."}
+        fresh = result and (run.get("run_id") is None or result.get("run_id") == run["run_id"])
+        if fresh:
+            run["result"], run["done"] = result, True
+            if result.get("status") == "complete":
+                run["files"] = {n: (d / n).read_bytes() for n in ("final_episode.mp4", "captions.srt", "thumbnail.jpg", "scenes.json")
+                                if (d / n).exists()}
+            return
+        run["fetch_attempts"] = run.get("fetch_attempts", 0) + 1
+        if run["status"] != "COMPLETE" or run["fetch_attempts"] >= 3:
+            run["done"] = True
+            run["result"] = {"status": "error", "error": f"Kernel ended with status {run['status']} and no matching result.json."}
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def render_monitor(run: dict):
@@ -230,7 +270,10 @@ def render_monitor(run: dict):
     c1.metric("Kaggle status", run.get("status", "…"))
     c2.metric("Elapsed", fmt_elapsed(time.time() - run["started"]))
     c3.metric("Kernel", run["ref"])
-    st.caption(f"Run ID `{run.get('run_id')}` · checked every {POLL_SECONDS}s")
+    kaggle_url = f"https://www.kaggle.com/code/{run['ref']}"
+    st.caption(f"Run ID `{run.get('run_id')}` · checked every {POLL_SECONDS}s · [Open kernel on Kaggle]({kaggle_url})")
+    if run.get("status_msg") and run.get("status") == "UNKNOWN":
+        st.warning(f"Status check note: {run['status_msg']}")
 
     res = run.get("result")
     if run.get("done") and res:
@@ -261,17 +304,17 @@ def render_monitor(run: dict):
             with st.expander("Kaggle log (tail)"):
                 st.code(run["log"])
         if st.button("Clear run"):
-            st.session_state.pop("run")
+            clear_active_run()
             st.rerun()
     else:
         b1, b2 = st.columns(2)
         if b1.button("Check now"):
             run["last_checked"] = 0
-            st.rerun()
+            st.rerun(scope="fragment")
         if b2.button("Stop watching"):
-            st.session_state.pop("run")
+            clear_active_run()
             st.rerun()
-        st.info("Rendering on Kaggle. This page refreshes itself; you can leave it open. "
+        st.info("Rendering on Kaggle. This monitor refreshes automatically every 30s without blocking the UI. "
                 "(Stopping the watch does not stop the Kaggle run.)")
 
 
@@ -284,9 +327,34 @@ st.caption("Story idea → Gemini shot list → LTX-2.5 on Kaggle (video + audio
 monitor = st.container()
 ss = st.session_state
 ss.setdefault("ver", 0)
+ss.setdefault("_secrets", {})
+
+if "run" not in ss and "ref" in st.query_params:
+    try:
+        started_val = float(st.query_params.get("started", time.time() - STALE_GRACE_SECONDS - 1))
+    except Exception:
+        started_val = time.time() - STALE_GRACE_SECONDS - 1
+    ss["run"] = {
+        "run_id": st.query_params.get("run_id") or None,
+        "ref": st.query_params["ref"],
+        "started": started_val,
+        "last_checked": 0,
+        "status": "…",
+        "done": False,
+    }
 
 with st.sidebar:
     st.header("Settings")
+    missing_init = [k for k in ("GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY") if not secret(k)]
+    with st.expander("API credentials (optional override)", expanded=bool(missing_init)):
+        st.caption("Configured via Streamlit Secrets by default; enter values here to override for this session.")
+        for key_name, is_pw in (("GEMINI_API_KEY", True), ("KAGGLE_USERNAME", False), ("KAGGLE_KEY", True)):
+            val = st.text_input(key_name, value=ss["_secrets"].get(key_name, ""),
+                                type="password" if is_pw else "default", key=f"ov_{key_name}")
+            if val.strip():
+                ss["_secrets"][key_name] = val.strip()
+            else:
+                ss["_secrets"].pop(key_name, None)
     missing = [k for k in ("GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY") if not secret(k)]
     if missing:
         st.error("Missing secrets: " + ", ".join(missing))
@@ -312,11 +380,18 @@ with st.sidebar:
 
     st.subheader("Kaggle")
     slug = st.text_input("Kernel slug", "autodrama-ltx-runner")
+    if st.button("Test Kaggle connection", disabled=not (secret("KAGGLE_USERNAME") and secret("KAGGLE_KEY"))):
+        ok_k, out_k = run_kaggle(["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
+        if ok_k:
+            st.success("Kaggle API connected.")
+        else:
+            st.error(f"Kaggle connection failed: {out_k.strip()}")
     with st.expander("Reattach to a run"):
-        ref_in = st.text_input("user/kernel-slug", f"{secret('KAGGLE_USERNAME')}/{slugify(slug)}")
+        default_user = secret("KAGGLE_USERNAME") or "username"
+        ref_in = st.text_input("user/kernel-slug", f"{default_user}/{slugify(slug)}")
         if st.button("Watch this kernel"):
-            ss.run = {"run_id": None, "ref": ref_in, "started": time.time() - STALE_GRACE_SECONDS - 1,
-                      "last_checked": 0, "status": "…", "done": False}
+            set_active_run({"run_id": None, "ref": ref_in.strip(), "started": time.time() - STALE_GRACE_SECONDS - 1,
+                            "last_checked": 0, "status": "…", "done": False})
             st.rerun()
 
 # ---- 1 · Story ----
@@ -404,26 +479,37 @@ if shot:
         with st.spinner("Pushing notebook to Kaggle…"):
             ok, out = push_kernel(nb, slugify(slug))
         if ok:
-            ss.run = {"run_id": run_id, "ref": f"{secret('KAGGLE_USERNAME')}/{slugify(slug)}",
-                      "started": time.time(), "last_checked": 0, "status": "QUEUED", "done": False}
+            set_active_run({"run_id": run_id, "ref": f"{secret('KAGGLE_USERNAME')}/{slugify(slug)}",
+                            "started": time.time(), "last_checked": 0, "status": "QUEUED", "done": False})
             st.rerun()
         else:
             st.error("Kaggle push failed:")
             st.code(out)
 
     with st.expander("Download the generated notebook (debug)"):
-        st.download_button("notebook.ipynb", json.dumps(build_notebook(make_payload("debug", False))), file_name="notebook.ipynb")
+        if st.checkbox("Prepare debug notebook for download"):
+            st.download_button("notebook.ipynb", json.dumps(build_notebook(make_payload("debug", False))), file_name="notebook.ipynb")
+
 
 # ---- Monitor (rendered into the container at the top) ----
+@st.fragment(run_every=POLL_SECONDS)
+def watch_run():
+    r = st.session_state.get("run")
+    if not r or r.get("done"):
+        return
+    if time.time() - r.get("last_checked", 0) >= POLL_SECONDS:
+        with st.spinner("Checking Kaggle…"):
+            poll_once(r)
+    render_monitor(r)
+    if r.get("done"):
+        st.rerun()
+
+
 run = ss.get("run")
 if run:
-    if not run.get("done") and time.time() - run.get("last_checked", 0) >= POLL_SECONDS:
-        with monitor:
-            with st.spinner("Checking Kaggle…"):
-                poll_once(run)
     with monitor:
-        render_monitor(run)
+        if run.get("done"):
+            render_monitor(run)
+        else:
+            watch_run()
         st.divider()
-    if not run.get("done"):
-        time.sleep(POLL_SECONDS)
-        st.rerun()
