@@ -171,7 +171,7 @@ def parse_status(text: str) -> str:
     return "UNKNOWN"
 
 
-def push_kernel(notebook: dict, slug: str, enable_gpu: bool = True) -> tuple[bool, str]:
+def push_kernel(notebook: dict, slug: str, enable_gpu: bool = True, dataset_sources: list[str] | None = None) -> tuple[bool, str]:
     d = Path(tempfile.mkdtemp(prefix="autodrama_"))
     try:
         meta = {
@@ -184,7 +184,8 @@ def push_kernel(notebook: dict, slug: str, enable_gpu: bool = True) -> tuple[boo
             "enable_gpu": enable_gpu,
             "enable_tpu": False,
             "enable_internet": True,
-            "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": [],
+            "dataset_sources": dataset_sources or [],
+            "competition_sources": [], "kernel_sources": [], "model_sources": [],
         }
         if enable_gpu:
             meta["machine_shape"] = "NvidiaTeslaT4"
@@ -439,6 +440,13 @@ with st.sidebar:
 
     st.subheader("Kaggle")
     slug = st.text_input("Kernel slug", "autodrama-ltx-runner")
+    ds_raw = st.text_input(
+        "Cached model datasets (optional)",
+        "",
+        placeholder="user/ltx25-weights-1, user/ltx25-weights-2",
+        help="Comma-separated Kaggle dataset slugs attached to /kaggle/input so Step 1 symlinks the 40 GB weights instead of re-downloading.",
+    )
+    dataset_sources = [s.strip() for s in ds_raw.split(",") if s.strip()]
     if st.button("Test Kaggle connection", disabled=not (secret("KAGGLE_USERNAME") and (secret("KAGGLE_KEY") or secret("KAGGLE_API_TOKEN")))):
         ok_k, out_k = run_kaggle(["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
         if ok_k:
@@ -577,7 +585,7 @@ if shot:
             st.error(f"Could not build the notebook: {e}")
             st.stop()
         with st.spinner("Pushing notebook to Kaggle…"):
-            ok, out = push_kernel(nb, slugify(slug))
+            ok, out = push_kernel(nb, slugify(slug), enable_gpu=True, dataset_sources=dataset_sources)
         if ok:
             set_active_run({"run_id": run_id, "ref": f"{secret('KAGGLE_USERNAME')}/{slugify(slug)}",
                             "started": time.time(), "last_checked": 0, "status": "QUEUED", "done": False})

@@ -20,6 +20,14 @@ Streamlit control panel for **LTX-2.5 22B Distilled** (video + synchronized audi
    ```
 4. Ensure your Kaggle account is **phone-verified** so remote GPU T4 x2 and Internet-enabled notebooks are allowed.
 
+## Save GPU Hours (Avoid Re-Downloading ~40 GB Every Run)
+
+Batch runs via `kaggle kernels push` start in a fresh container where `/kaggle/tmp` is empty. To avoid spending GPU quota re-downloading the 40 GB weights on every request:
+
+1. Upload or save the LTX-2.5 `.safetensors` + Gemma tokenizer files into one or more private **Kaggle Datasets** (you can build them from a **CPU-only** Kaggle notebook with `enable_gpu=False` so it uses **0 GPU quota**).
+2. In the Streamlit sidebar under **Kaggle → Cached model datasets**, enter your dataset slug(s), e.g. `username/ltx25-weights-1, username/ltx25-weights-2`.
+3. `Step 1` automatically scans `/kaggle/input` and symlinks any matching weight files instead of downloading them from Hugging Face.
+
 ## Run Locally
 
 ```bash
