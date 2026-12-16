@@ -126,17 +126,38 @@ def kaggle_cmd() -> list[str]:
 
 def run_kaggle(args: list[str], timeout: int = 300) -> tuple[bool, str]:
     env = os.environ.copy()
-    if secret("KAGGLE_USERNAME"):
-        env["KAGGLE_USERNAME"] = secret("KAGGLE_USERNAME")
-    if secret("KAGGLE_KEY"):
-        env["KAGGLE_KEY"] = secret("KAGGLE_KEY")
-    if secret("KAGGLE_API_TOKEN"):
-        env["KAGGLE_API_TOKEN"] = secret("KAGGLE_API_TOKEN")
+    user = secret("KAGGLE_USERNAME")
+    key = secret("KAGGLE_KEY")
+    token = secret("KAGGLE_API_TOKEN")
+    if not token and key.startswith("KGAT_"):
+        token = key
+
+    cfg_dir = Path(tempfile.mkdtemp(prefix="autodrama_kcfg_"))
     try:
+        env["KAGGLE_CONFIG_DIR"] = str(cfg_dir)
+        if token:
+            env["KAGGLE_API_TOKEN"] = token
+            at = cfg_dir / "access_token"
+            at.write_text(token, encoding="utf-8")
+            try:
+                os.chmod(at, 0o600)
+            except OSError:
+                pass
+        if user and key:
+            env["KAGGLE_USERNAME"] = user
+            env["KAGGLE_KEY"] = key
+            kj = cfg_dir / "kaggle.json"
+            kj.write_text(json.dumps({"username": user, "key": key}), encoding="utf-8")
+            try:
+                os.chmod(kj, 0o600)
+            except OSError:
+                pass
         p = subprocess.run(kaggle_cmd() + args, env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
     except Exception as e:
         return False, str(e)
-    return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+    finally:
+        shutil.rmtree(cfg_dir, ignore_errors=True)
 
 
 def parse_status(text: str) -> str:
@@ -150,27 +171,52 @@ def parse_status(text: str) -> str:
     return "UNKNOWN"
 
 
-def push_kernel(notebook: dict, slug: str) -> tuple[bool, str]:
+def push_kernel(notebook: dict, slug: str, enable_gpu: bool = True) -> tuple[bool, str]:
     d = Path(tempfile.mkdtemp(prefix="autodrama_"))
     try:
-        (d / "notebook.ipynb").write_text(json.dumps(notebook), encoding="utf-8")
-        (d / "kernel-metadata.json").write_text(json.dumps({
+        meta = {
             "id": f"{secret('KAGGLE_USERNAME')}/{slug}",
             "title": slug,
             "code_file": "notebook.ipynb",
             "language": "python",
             "kernel_type": "notebook",
             "is_private": True,
-            "enable_gpu": True,
+            "enable_gpu": enable_gpu,
             "enable_tpu": False,
             "enable_internet": True,
-            "machine_shape": "NvidiaTeslaT4",
             "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": [],
-        }, indent=2), encoding="utf-8")
+        }
+        if enable_gpu:
+            meta["machine_shape"] = "NvidiaTeslaT4"
+        (d / "notebook.ipynb").write_text(json.dumps(notebook), encoding="utf-8")
+        (d / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         ok, out = run_kaggle(["kernels", "push", "-p", str(d)])
         return ok and ("successfully pushed" in out.lower() or "kernel version" in out.lower()), out.strip()
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def build_smoke_notebook(run_id: str) -> dict:
+    code = (
+        "import json, pathlib, platform, sys\n"
+        f"run_id = {run_id!r}\n"
+        "work = pathlib.Path('/kaggle/working')\n"
+        "work.mkdir(parents=True, exist_ok=True)\n"
+        "info = {'run_id': run_id, 'status': 'complete', 'duration_sec': 0, 'scenes': 0, "
+        "'size_mb': 0, 'resolution': 'smoke-test', 'captions_burned': False, "
+        "'python': platform.python_version(), 'exe': sys.executable}\n"
+        "(work / 'result.json').write_text(json.dumps(info, indent=2))\n"
+        "print('Smoke test OK:', info)\n"
+    )
+    return {
+        "cells": [{"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
+                   "source": code.splitlines(keepends=True)}],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4, "nbformat_minor": 4,
+    }
 
 
 # ---------------------------------------------------------------------------------------
@@ -278,8 +324,11 @@ def render_monitor(run: dict):
     res = run.get("result")
     if run.get("done") and res:
         if res.get("status") == "complete":
-            st.success(f"Episode ready · {res.get('duration_sec')}s · {res.get('scenes')} scenes · "
-                       f"{res.get('resolution')} · {res.get('size_mb')} MB")
+            if res.get("resolution") == "smoke-test":
+                st.success(f"Kaggle smoke test passed (Python {res.get('python', '?')}). Push, execution, polling, and output download all work.")
+            else:
+                st.success(f"Episode ready · {res.get('duration_sec')}s · {res.get('scenes')} scenes · "
+                           f"{res.get('resolution')} · {res.get('size_mb')} MB")
             files = run.get("files", {})
             if "final_episode.mp4" in files:
                 st.video(files["final_episode.mp4"])
@@ -291,9 +340,9 @@ def render_monitor(run: dict):
                     cols[2].download_button("⬇ thumbnail.jpg", files["thumbnail.jpg"], "thumbnail.jpg", "image/jpeg")
                 if "scenes.json" in files:
                     cols[3].download_button("⬇ scenes.json", files["scenes.json"], "scenes.json")
-            else:
+            elif res.get("resolution") != "smoke-test":
                 st.warning("The run finished but the video file could not be downloaded. Open the notebook's Output tab on Kaggle.")
-            if not res.get("captions_burned"):
+            if res.get("resolution") != "smoke-test" and not res.get("captions_burned"):
                 st.caption("Captions were not burned into this video (none detected, or captions are off).")
         else:
             st.error(f"Run failed: {res.get('error', 'unknown error')}")
@@ -345,7 +394,17 @@ if "run" not in ss and "ref" in st.query_params:
 
 with st.sidebar:
     st.header("Settings")
-    missing_init = [k for k in ("GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY") if not secret(k)]
+    def _missing_secrets():
+        m = []
+        if not secret("GEMINI_API_KEY"):
+            m.append("GEMINI_API_KEY")
+        if not secret("KAGGLE_USERNAME"):
+            m.append("KAGGLE_USERNAME")
+        if not (secret("KAGGLE_KEY") or secret("KAGGLE_API_TOKEN")):
+            m.append("KAGGLE_KEY")
+        return m
+
+    missing_init = _missing_secrets()
     with st.expander("API credentials (optional override)", expanded=bool(missing_init)):
         st.caption("Configured via Streamlit Secrets by default; enter values here to override for this session.")
         for key_name, is_pw in (("GEMINI_API_KEY", True), ("KAGGLE_USERNAME", False), ("KAGGLE_KEY", True)):
@@ -355,7 +414,7 @@ with st.sidebar:
                 ss["_secrets"][key_name] = val.strip()
             else:
                 ss["_secrets"].pop(key_name, None)
-    missing = [k for k in ("GEMINI_API_KEY", "KAGGLE_USERNAME", "KAGGLE_KEY") if not secret(k)]
+    missing = _missing_secrets()
     if missing:
         st.error("Missing secrets: " + ", ".join(missing))
     gemini_model = st.text_input("Gemini model", "gemini-2.5-flash")
@@ -380,7 +439,7 @@ with st.sidebar:
 
     st.subheader("Kaggle")
     slug = st.text_input("Kernel slug", "autodrama-ltx-runner")
-    if st.button("Test Kaggle connection", disabled=not (secret("KAGGLE_USERNAME") and secret("KAGGLE_KEY"))):
+    if st.button("Test Kaggle connection", disabled=not (secret("KAGGLE_USERNAME") and (secret("KAGGLE_KEY") or secret("KAGGLE_API_TOKEN")))):
         ok_k, out_k = run_kaggle(["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
         if ok_k:
             st.success("Kaggle API connected.")
@@ -393,6 +452,47 @@ with st.sidebar:
             set_active_run({"run_id": None, "ref": ref_in.strip(), "started": time.time() - STALE_GRACE_SECONDS - 1,
                             "last_checked": 0, "status": "…", "done": False})
             st.rerun()
+
+# ---- 0 · Pre-flight Checks (step-by-step verification) ----
+with st.expander("0 · Pre-flight verification (test Secrets, Gemini, Kaggle & CPU smoke test)", expanded=False):
+    c_s, c_g, c_k, c_m = st.columns(4)
+    has_gem = bool(secret("GEMINI_API_KEY"))
+    has_ku = bool(secret("KAGGLE_USERNAME"))
+    has_kk = bool(secret("KAGGLE_KEY") or secret("KAGGLE_API_TOKEN"))
+    tok_kind = "KGAT token" if (secret("KAGGLE_API_TOKEN") or secret("KAGGLE_KEY").startswith("KGAT_")) else "legacy key"
+    c_s.metric("1. Secrets", "Ready" if (has_gem and has_ku and has_kk) else "Missing")
+    c_s.caption(f"Gemini: {'ok' if has_gem else 'missing'} · Kaggle: {'ok (' + tok_kind + ')' if (has_ku and has_kk) else 'missing'}")
+
+    if c_g.button("2. Test Gemini API", disabled=not has_gem):
+        try:
+            from google import genai
+            client = genai.Client(api_key=secret("GEMINI_API_KEY"))
+            r = client.models.generate_content(model=gemini_model, contents="Reply with OK")
+            ss["pf_gemini"] = (True, f"Gemini OK ({gemini_model}): {(r.text or '').strip()[:40]}")
+        except Exception as e:
+            ss["pf_gemini"] = (False, f"Gemini failed: {e}")
+    if "pf_gemini" in ss:
+        (c_g.success if ss["pf_gemini"][0] else c_g.error)(ss["pf_gemini"][1])
+
+    if c_k.button("3. Test Kaggle Auth", disabled=not (has_ku and has_kk)):
+        ok_k, out_k = run_kaggle(["kernels", "list", "--mine", "--page-size", "1"], timeout=30)
+        ss["pf_kaggle"] = (ok_k, "Kaggle auth OK" if ok_k else out_k.strip())
+    if "pf_kaggle" in ss:
+        (c_k.success if ss["pf_kaggle"][0] else c_k.error)(ss["pf_kaggle"][1])
+
+    smoke_disabled = not (has_ku and has_kk) or bool(ss.get("run") and not ss["run"].get("done"))
+    if c_m.button("4. Run CPU Smoke Test", disabled=smoke_disabled,
+                   help="Pushes a tiny CPU-only notebook to Kaggle to verify push, polling, and output download before GPU."):
+        smoke_id = uuid.uuid4().hex[:10]
+        smoke_slug = f"{slugify(slug)}-smoke-test"
+        with st.spinner("Pushing CPU smoke-test notebook to Kaggle…"):
+            ok_sm, out_sm = push_kernel(build_smoke_notebook(smoke_id), smoke_slug, enable_gpu=False)
+        if ok_sm:
+            set_active_run({"run_id": smoke_id, "ref": f"{secret('KAGGLE_USERNAME')}/{smoke_slug}",
+                            "started": time.time(), "last_checked": 0, "status": "QUEUED", "done": False})
+            st.rerun()
+        else:
+            c_m.error(f"Smoke test push failed: {out_sm}")
 
 # ---- 1 · Story ----
 st.header("1 · Story")
