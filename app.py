@@ -252,6 +252,65 @@ def fmt_elapsed(sec: float) -> str:
 
 
 # ---------------------------------------------------------------------------------------
+# Cross-device run state persistence
+# ---------------------------------------------------------------------------------------
+import json as _json
+from pathlib import Path as _Path
+
+_RUN_STATE_DIR = _Path(".autodrama_runs")
+_RUN_STATE_DIR.mkdir(exist_ok=True)
+
+def _run_state_path(ref: str) -> _Path:
+    # Sanitize ref for filename
+    safe = ref.replace("/", "_").replace(":", "_")
+    return _RUN_STATE_DIR / f"{safe}.json"
+
+
+def save_run_state(run: dict):
+    """Persist run state to disk for cross-device sync."""
+    if not run.get("ref"):
+        return
+    path = _run_state_path(run["ref"])
+    # Only save serializable fields
+    serializable = {
+        "run_id": run.get("run_id"),
+        "ref": run.get("ref"),
+        "started": run.get("started"),
+        "last_checked": run.get("last_checked", 0),
+        "status": run.get("status", "…"),
+        "done": run.get("done", False),
+        "status_msg": run.get("status_msg"),
+        "result": run.get("result"),
+        "log": run.get("log"),
+        "fetch_attempts": run.get("fetch_attempts", 0),
+    }
+    try:
+        path.write_text(_json.dumps(serializable, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_run_state(ref: str) -> dict | None:
+    """Load run state from disk."""
+    path = _run_state_path(ref)
+    if not path.exists():
+        return None
+    try:
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        # Convert bytes back if needed (files are not persisted)
+        return data
+    except Exception:
+        return None
+
+
+def delete_run_state(ref: str):
+    """Delete persisted run state."""
+    path = _run_state_path(ref)
+    if path.exists():
+        path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------------------
 # Polling
 # ---------------------------------------------------------------------------------------
 def set_active_run(run: dict):
@@ -262,9 +321,13 @@ def set_active_run(run: dict):
         st.query_params["run_id"] = run["run_id"]
     elif "run_id" in st.query_params:
         del st.query_params["run_id"]
+    save_run_state(run)
 
 
 def clear_active_run():
+    run = st.session_state.get("run")
+    if run and run.get("ref"):
+        delete_run_state(run["ref"])
     st.session_state.pop("run", None)
     for k in ("ref", "run_id", "started"):
         if k in st.query_params:
@@ -279,6 +342,7 @@ def poll_once(run: dict):
         run["status_msg"] = out.strip()
     elapsed = time.time() - run["started"]
     if run["status"] not in ("COMPLETE", "ERROR", "CANCELED") or elapsed < STALE_GRACE_SECONDS:
+        save_run_state(run)
         return
 
     d = Path(tempfile.mkdtemp(prefix="autodrama_out_"))
@@ -302,11 +366,13 @@ def poll_once(run: dict):
             if result.get("status") == "complete":
                 run["files"] = {n: (d / n).read_bytes() for n in ("final_episode.mp4", "captions.srt", "thumbnail.jpg", "scenes.json")
                                 if (d / n).exists()}
+            save_run_state(run)
             return
         run["fetch_attempts"] = run.get("fetch_attempts", 0) + 1
         if run["status"] != "COMPLETE" or run["fetch_attempts"] >= 3:
             run["done"] = True
             run["result"] = {"status": "error", "error": f"Kernel ended with status {run['status']} and no matching result.json."}
+            save_run_state(run)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -380,17 +446,22 @@ ss.setdefault("ver", 0)
 ss.setdefault("_secrets", {})
 
 if "run" not in ss and "ref" in st.query_params:
-    try:
-        started_val = float(st.query_params.get("started", time.time() - STALE_GRACE_SECONDS - 1))
-    except Exception:
-        started_val = time.time() - STALE_GRACE_SECONDS - 1
-    ss["run"] = {
-        "run_id": st.query_params.get("run_id") or None,
-        "ref": st.query_params["ref"],
-        "started": started_val,
-        "last_checked": 0,
-        "status": "…",
-        "done": False,
+    # NEW: Try to restore persisted run state from disk (cross-device sync)
+    persisted = load_run_state(st.query_params["ref"])
+    if persisted:
+        ss["run"] = persisted
+    else:
+        try:
+            started_val = float(st.query_params.get("started", time.time() - STALE_GRACE_SECONDS - 1))
+        except Exception:
+            started_val = time.time() - STALE_GRACE_SECONDS - 1
+        ss["run"] = {
+            "run_id": st.query_params.get("run_id") or None,
+            "ref": st.query_params["ref"],
+            "started": started_val,
+            "last_checked": 0,
+            "status": "…",
+            "done": False,
     }
 
 with st.sidebar:
