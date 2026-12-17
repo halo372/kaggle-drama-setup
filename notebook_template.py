@@ -70,6 +70,16 @@ def video_size(path):
 _inp = [p.name for p in pathlib.Path("/kaggle/input").rglob("*") if p.is_file()] if pathlib.Path("/kaggle/input").exists() else []
 print(f"📂 /kaggle/input files ({len(_inp)}):", _inp[:20], flush=True)
 write_result("running", progress="setup: installing dependencies and downloading model weights")
+# NEW: Fail fast if CUDA is not available (prevents the model load hang)
+try:
+    import torch
+    if not torch.cuda.is_available():
+        write_result("error", error="CUDA not available - cannot run LTX-2.5 on GPU. "
+                                     "This notebook requires Kaggle GPU T4 with accessible CUDA drivers.")
+        import sys
+        sys.exit(0)
+except ImportError:
+    pass  # torch may not be installed yet
 with guard("setup"):
     run_step("ltx_step1_setup", "__STEP1__")
 """
@@ -98,6 +108,18 @@ with guard("generate"):
 # Replaces the Gradio UI section inside the engine script (runs after the model is loaded).
 BATCH_DRIVER = r"""# ==== AutoDrama batch driver: replaces the Gradio UI. Renders every scene (video + audio), chaining last frames ====
 import json as _json
+
+# NEW: Verify CUDA is available before any scene generation (prevents model load hang)
+try:
+    import torch
+    if not torch.cuda.is_available():
+        write_result("error", error="CUDA not available during batch render. "
+                                     "The GPU drivers may not be accessible in this Kaggle container. "
+                                     "Stopping to prevent GPU billing.")
+        import sys
+        sys.exit(0)
+except ImportError:
+    pass
 
 BATCH = _json.load(open("/kaggle/tmp/batch_input.json"))
 SCENES, CFG = BATCH["scenes"], BATCH["config"]

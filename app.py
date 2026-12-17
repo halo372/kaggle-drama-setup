@@ -495,6 +495,22 @@ with st.expander("0 · Pre-flight verification (test Secrets, Gemini, Kaggle & C
     if "pf_kaggle" in ss:
         (c_k.success if ss["pf_kaggle"][0] else c_k.error)(ss["pf_kaggle"][1])
 
+    # NEW: Test CUDA availability
+    if c_k.button("3b. Test CUDA Availability", disabled=not (has_ku and has_kk)):
+        try:
+            import torch
+            cuda_ok = torch.cuda.is_available()
+            gpu_count = torch.cuda.device_count() if cuda_ok else 0
+            if cuda_ok:
+                gpu_names = [torch.cuda.get_device_name(i) for i in range(gpu_count)]
+                ss["pf_cuda"] = (True, f"CUDA available • {gpu_count} GPU(s): {', '.join(gpu_names)}")
+            else:
+                ss["pf_cuda"] = (False, "CUDA not available - GPU drivers not accessible in this environment")
+        except ImportError:
+            ss["pf_cuda"] = (False, "PyTorch not installed")
+    if "pf_cuda" in ss:
+        (c_k.success if ss["pf_cuda"][0] else c_k.error)(ss["pf_cuda"][1])
+
     smoke_disabled = not (has_ku and has_kk) or bool(ss.get("run") and not ss["run"].get("done"))
     if c_m.button("4. Run CPU Smoke Test", disabled=smoke_disabled,
                    help="Pushes a tiny CPU-only notebook to Kaggle to verify push, polling, and output download before GPU."):
@@ -585,6 +601,16 @@ if shot:
         }
 
     if st.button("🚀 Push to Kaggle and render", type="primary", disabled=bool(problems)):
+        # NEW: Block GPU push if CUDA is not available locally
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                st.error("⚠ CUDA not available - GPU drivers not accessible in this environment. "
+                         "The model load will hang on Kaggle. Use the CPU smoke test first, "
+                         "or ensure your local environment has CUDA drivers installed.")
+                st.stop()
+        except ImportError:
+            pass  # torch not installed yet
         run_id = uuid.uuid4().hex[:10]
         try:
             nb = build_notebook(make_payload(run_id, True))
