@@ -11,5 +11,8 @@ __pycache__/
 
 # Temporary / generated outputs
 autodrama_*/
+.autodrama_runs/
+logs/
 *.mp4
 *.srt
+*.log
