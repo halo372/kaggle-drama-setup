@@ -512,10 +512,10 @@ with st.sidebar:
     st.subheader("Kaggle")
     slug = st.text_input("Kernel slug", "autodrama-ltx-runner")
     ds_raw = st.text_input(
-        "Cached model datasets (optional)",
+        "Cached model datasets (required for GPU runs)",
         "",
         placeholder="user/ltx25-weights-1, user/ltx25-weights-2",
-        help="Comma-separated Kaggle dataset slugs (or URLs) attached to /kaggle/input so Step 1 copies the 40 GB weights to local scratch instead of re-downloading.",
+        help="Comma-separated Kaggle dataset slugs (or URLs) attached to /kaggle/input so Step 1 copies the 40 GB weights to local scratch. Without them the GPU run stops at Step 1 in about a second instead of downloading ~40 GB.",
     )
     dataset_sources = []
     for s in ds_raw.split(","):
@@ -653,6 +653,8 @@ if shot:
     problems = []
     if missing:
         problems.append("Add the missing secrets.")
+    if not dataset_sources:
+        problems.append("Attach the LTX-2.5 weights dataset under Kaggle → Cached model datasets. GPU runs stop at Step 1 without it instead of downloading ~40 GB.")
     if ss.get("run") and not ss["run"].get("done"):
         problems.append("A run is already in progress.")
     for p in problems:

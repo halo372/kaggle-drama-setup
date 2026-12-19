@@ -26,7 +26,9 @@ Batch runs via `kaggle kernels push` start in a fresh container where `/kaggle/t
 
 1. Upload or save the LTX-2.5 `.safetensors` + Gemma tokenizer files into one or more private **Kaggle Datasets** (you can build them from a **CPU-only** Kaggle notebook with `enable_gpu=False` so it uses **0 GPU quota**).
 2. In the Streamlit sidebar under **Kaggle → Cached model datasets**, enter your dataset slug(s), e.g. `username/ltx25-weights-1, username/ltx25-weights-2`.
-3. `Step 1` automatically scans `/kaggle/input` and copies any matching weight files to local scratch (`/kaggle/tmp/ltx25_models`) instead of downloading them from Hugging Face (copying, not symlinking, avoids slow/stalling FUSE reads while MMGP loads the model).
+3. `Step 1` automatically scans `/kaggle/input` and copies any matching weight files to local scratch (`/kaggle/tmp/ltx25_models`) instead of downloading them from Hugging Face (copying, not symlinking, avoids slow/stalling FUSE reads while MMGP loads the model). If the weights dataset is not attached, `Step 1` fails immediately with a clear error instead of falling back to a ~40 GB download during a GPU session; the dashboard also blocks GPU pushes until a dataset slug is configured.
+
+Each finished scene is saved to `/kaggle/working/clips/` as soon as it is rendered, so completed scenes survive a cancelled or timed-out run in the Kaggle Output. When stitching succeeds, those intermediate clips are removed and `/kaggle/working` keeps only `final_episode.mp4`, `captions.srt`, `thumbnail.jpg`, `scenes.json`, and `result.json`.
 
 ## Run Locally
 

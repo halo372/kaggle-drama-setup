@@ -21,6 +21,14 @@ CELL1 = r"""
 # ===== AutoDrama | CELL 1: payload, helpers, then LTX-2.5 setup (your Step 1, unchanged) =====
 import base64, gc, json, os, pathlib, shutil, subprocess, sys, time, traceback
 
+# Logs must reach Kaggle's log viewer immediately, even in a background commit (Save & Run All).
+os.environ["PYTHONUNBUFFERED"] = "1"
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
 PAYLOAD = json.loads(base64.b64decode("__PAYLOAD__").decode("utf-8"))
 RUN_ID, SCENES, CFG = PAYLOAD["run_id"], PAYLOAD["scenes"], PAYLOAD["config"]
 WORK, TMP = pathlib.Path("/kaggle/working"), pathlib.Path("/kaggle/tmp")
@@ -89,20 +97,28 @@ with guard("setup"):
 # --------------------------------------------------------------------------------------
 CELL2 = r"""
 # ===== AutoDrama | CELL 2: LTX-2.5 engine in batch mode (your Step 2, Gradio UI replaced by a scene loop) =====
+import os, sys
+os.environ["PYTHONUNBUFFERED"] = "1"
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
 with guard("generate"):
     write_result("running", progress="generating scenes with LTX-2.5 (video + audio)")
     (TMP / "batch_input.json").write_text(json.dumps({"scenes": SCENES, "config": CFG}))
     if PAYLOAD.get("character_image_b64"):
         (TMP / "character_ref.jpg").write_bytes(base64.b64decode(PAYLOAD["character_image_b64"]))
-    (TMP / "batch_result.json").unlink(missing_ok=True)
+    (WORK / "batch_result.json").unlink(missing_ok=True)
 
     run_step("ltx_step2_engine", "__STEP2__")
 
     if "rc" not in globals() or rc != 0:
         raise RuntimeError("The LTX engine stopped before finishing all scenes (see the log above).")
-    if not (TMP / "batch_result.json").exists():
+    if not (WORK / "batch_result.json").exists():
         raise RuntimeError("The LTX engine exited without writing batch_result.json.")
-    print("\nAll scenes rendered:", [c["path"] for c in json.loads((TMP / "batch_result.json").read_text())["clips"]], flush=True)
+    print("\nAll scenes rendered:", [c["path"] for c in json.loads((WORK / "batch_result.json").read_text())["clips"]], flush=True)
 """
 
 # Replaces the Gradio UI section inside the engine script (runs after the model is loaded).
@@ -123,10 +139,12 @@ except ImportError:
 
 BATCH = _json.load(open("/kaggle/tmp/batch_input.json"))
 SCENES, CFG = BATCH["scenes"], BATCH["config"]
-OUTPUT_DIR = "/kaggle/tmp/clips"          # generate_video() saves its MP4s here (kept out of the Kaggle output panel)
+# Finished clips and the batch manifest live in /kaggle/working (not /kaggle/tmp): Kaggle saves /kaggle/working even when
+# a commit times out or is cancelled, so completed scenes are never lost. /kaggle/tmp is wiped when the container ends.
+OUTPUT_DIR = "/kaggle/working/clips"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 REF_PATH, LAST_FRAME = "/kaggle/tmp/character_ref.jpg", "/kaggle/tmp/last_frame.png"
-BATCH_RESULT = "/kaggle/tmp/batch_result.json"
+BATCH_RESULT = "/kaggle/working/batch_result.json"
 DUR_LABELS = {2: "2 s (49 frames)", 3: "3 s (73 frames)", 5: "5 s (121 frames)", 8: "8 s (193 frames)", 10: "10 s (241 frames)"}
 
 
@@ -203,6 +221,13 @@ def extract_last_frame(clip):
     return os.path.exists(LAST_FRAME) and os.path.getsize(LAST_FRAME) > 0
 
 
+def save_batch_result(ok, clips):
+    tmp = BATCH_RESULT + ".tmp"
+    with open(tmp, "w") as f:
+        _json.dump({"ok": ok, "clips": clips}, f)
+    os.replace(tmp, BATCH_RESULT)
+
+
 def run_batch():
     ref_img = Image.open(REF_PATH).convert("RGB") if os.path.exists(REF_PATH) else None
     have_last, clips = False, []
@@ -236,10 +261,10 @@ def run_batch():
         have_last = extract_last_frame(target)
         free_vram()
         clips.append({"scene": i + 1, "path": target, "duration": probe_duration(target)})
-        _json.dump({"ok": False, "clips": clips}, open(BATCH_RESULT, "w"))
+        save_batch_result(False, clips)
         print("[ok] scene " + str(i + 1) + ": " + target + " (" + str(round(clips[-1]["duration"], 1)) + " s, video + audio)", flush=True)
 
-    _json.dump({"ok": True, "clips": clips}, open(BATCH_RESULT, "w"))
+    save_batch_result(True, clips)
 
 
 try:
@@ -257,11 +282,19 @@ os._exit(0)      # release both GPUs immediately; the notebook continues with th
 # --------------------------------------------------------------------------------------
 CELL3 = r"""
 # ===== AutoDrama | CELL 3: stitch, loudness-match, crossfade, captions, final encode, thumbnail =====
+import os, sys
+os.environ["PYTHONUNBUFFERED"] = "1"
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
 with guard("stitch"):
     write_result("running", progress="stitching the episode")
     import difflib, re
 
-    batch = json.loads((TMP / "batch_result.json").read_text())
+    batch = json.loads((WORK / "batch_result.json").read_text())
     clips = sorted(batch["clips"], key=lambda c: c["scene"])
     if not clips:
         raise RuntimeError("No clips to stitch")
@@ -399,7 +432,7 @@ with guard("stitch"):
     # 6) extras + tidy the Kaggle output (only the deliverables stay in /kaggle/working) ----------------------
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{min(1.5, TOTAL / 2):.2f}", "-i", str(FINAL), "-frames:v", "1", "-q:v", "2", str(WORK / "thumbnail.jpg")])
     (WORK / "scenes.json").write_text(json.dumps(SCENES, indent=2))
-    for junk in ("Wan2GP", "outputs", "__pycache__", "run_ltx25.py", "ltx25_settings.json"):
+    for junk in ("Wan2GP", "outputs", "clips", "batch_result.json", "__pycache__", "run_ltx25.py", "ltx25_settings.json"):
         p = WORK / junk
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
