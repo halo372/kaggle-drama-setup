@@ -515,7 +515,7 @@ with st.sidebar:
         "Cached model datasets (optional)",
         "",
         placeholder="user/ltx25-weights-1, user/ltx25-weights-2",
-        help="Comma-separated Kaggle dataset slugs (or URLs) attached to /kaggle/input so Step 1 symlinks the 40 GB weights instead of re-downloading.",
+        help="Comma-separated Kaggle dataset slugs (or URLs) attached to /kaggle/input so Step 1 copies the 40 GB weights to local scratch instead of re-downloading.",
     )
     dataset_sources = []
     for s in ds_raw.split(","):
